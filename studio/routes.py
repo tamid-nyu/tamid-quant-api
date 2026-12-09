@@ -50,6 +50,26 @@ def auth_verify(body: VerifyRequest):
     return auth.verify_code(body.email, body.code)
 
 
+class PasswordSignIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=auth.PASSWORD_MAX)
+
+
+class PasswordChange(BaseModel):
+    current: str = Field('', max_length=auth.PASSWORD_MAX)
+    new: str = Field(max_length=auth.PASSWORD_MAX)
+
+
+@router.post('/auth/password')
+def auth_password(body: PasswordSignIn):
+    return auth.sign_in_password(body.email, body.password)
+
+
+@router.post('/me/password')
+def change_password(body: PasswordChange, member=Depends(auth.current_member)):
+    return auth.change_password(member, body.current, body.new)
+
+
 @router.get('/me')
 def me(member=Depends(auth.current_member)):
     used = db.one("select count(*) as n from agent_runs where member_id = %s and status <> 'unavailable' "
