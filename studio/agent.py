@@ -147,6 +147,18 @@ FIX_TOOL = {
     },
 }
 
+EDIT_TOOL = {
+    'name': 'edit_script',
+    'description': 'Fix the saved script by replacing exact snippets (each old must appear exactly once). Cheaper '
+                   'than resending the whole script with save_strategy.',
+    'input_schema': {
+        'type': 'object', 'additionalProperties': False, 'required': ['edits'],
+        'properties': {'edits': {'type': 'array', 'items': {
+            'type': 'object', 'additionalProperties': False, 'required': ['old', 'new'],
+            'properties': {'old': {'type': 'string'}, 'new': {'type': 'string'}}}}},
+    },
+}
+
 TOOL = {
     'name': 'save_strategy',
     'description': 'Save the strategy written from the one-pager.',
@@ -278,6 +290,21 @@ def apply_fix(out, fix):
     return out, errors
 
 
+def apply_edits(out, edits):
+    """Apply edit_script to a saved result. Returns (new result, problems with the edits)."""
+    out, errors = copy.deepcopy(out), []
+    script = out.get('script') or ''
+    for e in edits.get('edits') or []:
+        old, new = str(e.get('old') or ''), str(e.get('new') or '')
+        n = script.count(old) if old else 0
+        if n != 1:
+            errors.append(f'edit_script: {"not found" if n == 0 else f"found {n} times"}: {old[:80]!r}')
+            continue
+        script = script.replace(old, new, 1)
+    out['script'] = script
+    return out, errors
+
+
 def data_feedback(problems, lookup):
     """The tool_result text for symbols that do not pull, with real candidates for each."""
     lines = ['These DATA symbols do not pull:']
@@ -312,100 +339,128 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
     problems, cache = [], {}
     lookups = repairs = rounds = since = turns = trials = run_repairs = 0
     tried = None  # the last dry run's result
-    fixing = False  # a data round is open: the model owes fix_symbols or save_strategy
-    while turns < MAX_TURNS:
-        turns += 1
-        if out is None:
-            force = 'save_strategy' if (lookups >= MAX_LOOKUPS or left() < SAVE_HEADROOM_S
-                                        or turns >= MAX_TURNS - 1) else None
-            tools = [SEARCH_TOOL, CHECK_TOOL, TOOL]
-        else:
-            force = 'fix_symbols' if fixing and (since >= 3 or left() < FIX_HEADROOM_S) else None
-            tools = [SEARCH_TOOL, CHECK_TOOL, FIX_TOOL, TOOL]
-        try:
-            model, content, u = call(messages, oidc_token, post, tools=tools, choice=force,
-                                     max_tokens=None if force != 'fix_symbols' else LOOKUP_MAX_TOKENS,
-                                     timeout=_timeout(deadline))
-        except (AgentFailed, requests.RequestException):
+    fixing = False  # a round is open: the model owes a fix (fix_symbols / edit_script) or save_strategy
+    owed, edit_retries = 'fix_symbols', 0
+    try:
+        while turns < MAX_TURNS:
+            turns += 1
             if out is None:
-                raise
-            break  # a repair turn failed or ran out of time: keep the last saved strategy
-        for k in usage:
-            usage[k] += int(u.get(k) or 0)
-        uses = [b for b in content if b.get('type') == 'tool_use']
-        if not uses:
-            if out is not None and not fixing:
-                break
-            messages += [{'role': 'assistant', 'content': content or [{'type': 'text', 'text': '…'}]},
-                         {'role': 'user', 'content': 'Call save_strategy with the full result.' if out is None
-                          else 'Call fix_symbols or save_strategy.'}]
-            lookups, since = lookups + 1, since + 1
-            continue
-        results, final = [], None
-        for b in uses:
-            if b.get('name') in ('search_symbols', 'check_symbols'):
-                results.append(_result(b, _lookup(b, lookup, cache)))
-            elif b.get('name') in ('save_strategy', 'fix_symbols') and final is None:
-                final = b
+                force = 'save_strategy' if (lookups >= MAX_LOOKUPS or left() < SAVE_HEADROOM_S
+                                            or turns >= MAX_TURNS - 1) else None
+                tools = [SEARCH_TOOL, CHECK_TOOL, TOOL]
             else:
-                results.append(_result(b, 'Ignored: one save_strategy or fix_symbols per turn.', True))
-        if final is None:
-            lookups, since = lookups + 1, since + 1
-            messages += [{'role': 'assistant', 'content': content}, {'role': 'user', 'content': results}]
-            continue
-        if final['name'] == 'save_strategy':
-            candidate, fix_errors = final.get('input') or {}, []
-            if not candidate.get('script') and out is not None:
-                candidate = {**out, **candidate, 'script': out['script']}
-        elif out is None:
-            candidate, fix_errors = None, ['Nothing is saved yet; call save_strategy first']
-        else:
-            candidate, fix_errors = apply_fix(out, final.get('input') or {})
-        if candidate is not None:
-            out, tried = candidate, None
-        script = (out or {}).get('script') or ''
-        checks, data_spec, params = interface.check(script)
-        feedback = None
-        if out is None:
-            feedback = fix_errors[0]
-            lookups += 1
-        else:
-            parts = []
-            if not interface.passed(checks) and repairs < INTERFACE_REPAIRS and left() > SAVE_HEADROOM_S / 2:
-                repairs += 1
-                failed = [f"{c['id']}: {c['detail']}" for c in checks if not c['ok']]
-                parts.append('The script failed interface checks:\n' + '\n'.join(failed)
-                             + '\nFix them and call save_strategy again with the full result.')
-            # Data is checked whenever the script can run, even while an advisory check (data_used) fails.
-            problems = lookup.validate(data_spec, cache) if runnable(checks) and data_spec else []
-            if problems and (parts or rounds < DATA_ROUNDS and left() > FIX_HEADROOM_S):
-                rounds += 0 if parts else 1
-                parts.append(data_feedback(problems, lookup))
-            if trial and not parts and not problems and runnable(checks) and trials < 2 \
-                    and left() > TRIAL_HEADROOM_S:
-                trials += 1
-                try:
-                    tried = trial(script, int(min(TRIAL_WALL_S, left() - 20)))
-                except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
-                    tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
-                if tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES \
-                        and run_repairs < 1 and left() > SAVE_HEADROOM_S * 0.75:
-                    run_repairs += 1
-                    parts.append(f"A dry run of the script on its real data failed at {tried['stage']}: "
-                                 f"{tried.get('error')}\n{str(tried.get('detail') or '')[-1500:]}\n"
-                                 'Fix the script and call save_strategy again with the full result.')
-            if fix_errors and parts:
-                parts.insert(0, '\n'.join(fix_errors))
-            feedback = '\n\n'.join(parts) or None
-        if feedback is None:
-            break
-        fixing, since = out is not None, 0
-        messages += [{'role': 'assistant', 'content': content},
-                     {'role': 'user', 'content': results + [_result(final, feedback, True)]}]
+                force = owed if fixing and (since >= 3 or left() < FIX_HEADROOM_S) else None
+                tools = [SEARCH_TOOL, CHECK_TOOL, FIX_TOOL, EDIT_TOOL, TOOL]
+            try:
+                model, content, u = call(messages, oidc_token, post, tools=tools, choice=force,
+                                         max_tokens=LOOKUP_MAX_TOKENS if force == 'fix_symbols' else None,
+                                         timeout=_timeout(deadline))
+            except (AgentFailed, requests.RequestException):
+                if out is None:
+                    raise
+                break  # a repair turn failed or ran out of time: keep the last saved strategy
+            for k in usage:
+                usage[k] += int(u.get(k) or 0)
+            uses = [b for b in content if b.get('type') == 'tool_use']
+            if not uses:
+                if out is not None and not fixing:
+                    break
+                messages += [{'role': 'assistant', 'content': content or [{'type': 'text', 'text': '…'}]},
+                             {'role': 'user', 'content': 'Call save_strategy with the full result.' if out is None
+                              else 'Call fix_symbols or save_strategy.'}]
+                lookups, since = lookups + 1, since + 1
+                continue
+            results, final = [], None
+            for b in uses:
+                if b.get('name') in ('search_symbols', 'check_symbols'):
+                    results.append(_result(b, _lookup(b, lookup, cache)))
+                elif b.get('name') in ('save_strategy', 'fix_symbols', 'edit_script') and final is None:
+                    final = b
+                else:
+                    results.append(_result(b, 'Ignored: one save_strategy, fix_symbols or edit_script per turn.', True))
+            if final is None:
+                lookups, since = lookups + 1, since + 1
+                messages += [{'role': 'assistant', 'content': content}, {'role': 'user', 'content': results}]
+                continue
+            if final['name'] == 'save_strategy':
+                candidate, fix_errors = dict(final.get('input') or {}), []
+                if not candidate.get('script'):
+                    # A reply cut off at the output cap can arrive without its script: never save that.
+                    cut = ['save_strategy arrived without a script (the reply may have been cut off). Call '
+                           'save_strategy again with the complete script and a short review.']
+                    if out is None:
+                        candidate, fix_errors = None, cut
+                    else:
+                        candidate = {**out, **{k: v for k, v in candidate.items() if v}, 'script': out.get('script')}
+            elif out is None:
+                candidate, fix_errors = None, ['Nothing is saved yet; call save_strategy first']
+            elif final['name'] == 'edit_script':
+                candidate, fix_errors = apply_edits(out, final.get('input') or {})
+            else:
+                candidate, fix_errors = apply_fix(out, final.get('input') or {})
+            if candidate is not None:
+                out, tried = candidate, None
+            script = (out or {}).get('script') or ''
+            checks, data_spec, params = interface.check(script)
+            feedback = None
+            if out is None:
+                feedback = fix_errors[0]
+                lookups += 1
+            else:
+                parts = []
+                if not interface.passed(checks) and repairs < INTERFACE_REPAIRS and left() > SAVE_HEADROOM_S / 2:
+                    repairs += 1
+                    failed = [f"{c['id']}: {c['detail']}" for c in checks if not c['ok']]
+                    owed = 'save_strategy'
+                    parts.append('The script failed interface checks:\n' + '\n'.join(failed)
+                                 + '\nFix them and call save_strategy again with the full result.')
+                # Data is checked whenever the script can run, even while an advisory check (data_used) fails.
+                problems = lookup.validate(data_spec, cache) if runnable(checks) and data_spec else []
+                if problems and (parts or rounds < DATA_ROUNDS and left() > FIX_HEADROOM_S):
+                    rounds += 0 if parts else 1
+                    parts.append(data_feedback(problems, lookup))
+                    owed = 'fix_symbols'
+                if fix_errors and not parts and final['name'] != 'save_strategy' and edit_retries < 1 \
+                        and left() > FIX_HEADROOM_S:
+                    edit_retries += 1  # the fix did not apply: say why once, before spending a dry run
+                    parts.append('\n'.join(fix_errors) + '\nUse exact snippets copied from the saved script.')
+                    fix_errors = []
+                if trial and not parts and not problems and runnable(checks) and trials < 2 \
+                        and left() > TRIAL_HEADROOM_S:
+                    trials += 1
+                    try:
+                        tried = trial(script, int(min(TRIAL_WALL_S, left() - 20)))
+                    except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
+                        tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
+                    if tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES \
+                            and run_repairs < 1 and left() > SAVE_HEADROOM_S * 0.75:
+                        run_repairs += 1
+                        owed = 'edit_script'
+                        parts.append(f"A dry run of the script on its real data failed at {tried['stage']}: "
+                                     f"{tried.get('error')}\n{str(tried.get('detail') or '')[-1500:]}\n"
+                                     'Fix it with edit_script (exact snippet replacements), or save_strategy '
+                                     'with the full result if much has to change.')
+                if fix_errors and parts:
+                    parts.insert(0, '\n'.join(fix_errors))
+                feedback = '\n\n'.join(parts) or None
+            if feedback is None:
+                break
+            fixing, since = out is not None, 0
+            messages += [{'role': 'assistant', 'content': content},
+                         {'role': 'user', 'content': results + [_result(final, feedback, True)]}]
+    except AgentUnavailable:
+        raise
+    except Exception:  # noqa: BLE001 - a lookup, dry run or repair problem never costs a saved draft
+        if not (out or {}).get('script'):
+            raise
+        checks, data_spec, params = interface.check(out['script'])
     out = out or {}
     review = copy.deepcopy(out.get('review') or {})
-    if runnable(checks) and data_spec:
-        problems = lookup.validate(data_spec, cache)
+    try:
+        problems = lookup.validate(data_spec, cache) if runnable(checks) and data_spec else []
+    except Exception:  # noqa: BLE001 - a source being down leaves the draft unmarked, not unsaved
+        problems = []
+    if problems:
         unresolved = [{'name': p['name'], 'source': p['source'], 'symbol': p['symbol'], 'detail': p['detail'],
                        'candidates': [{k: c.get(k) for k in ('symbol', 'title', 'opened', 'closes') if c.get(k)}
                                       for c in (p.get('candidates') if 'candidates' in p else
