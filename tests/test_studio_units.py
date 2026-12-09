@@ -266,3 +266,29 @@ def test_route_uses_deepseek_when_its_key_is_set(monkeypatch):
     monkeypatch.setenv('DEEPSEEK_API_KEY', 'k')
     url, auth, model = agent.route()
     assert url == agent.DEEPSEEK_URL and auth == {'x-api-key': 'k'} and model == 'deepseek-chat'
+
+
+def test_symbols_are_checked_while_an_advisory_check_fails(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    unused = KALSHI_SCRIPT.replace('    odds = data["politics"]\n', '')
+    assert [c['id'] for c in interface.check(unused)[0] if not c['ok']] == ['data_used']
+    fixed = KALSHI_SCRIPT.replace('KXCR-NDAA', 'KXNDAA-26JUL-26DEC25')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        return reply(saved(unused if len(calls) == 1 else fixed, f'v{len(calls)}'))
+
+    result = agent.write('one pager text ' * 20, post=post,
+                         lookup=Lookup(bad={'KXCR-NDAA'}, candidates=[{'symbol': 'KXNDAA-26JUL-26DEC25'}]))
+    feedback = calls[1]['messages'][-1]['content'][-1]['content']
+    assert 'data_used' in feedback and 'KXCR-NDAA' in feedback and 'KXNDAA-26JUL-26DEC25' in feedback
+    assert len(calls) == 2 and interface.passed(result['checks']) and 'unresolved' not in result['review']
+
+
+def test_an_unrepaired_advisory_check_still_reports_unresolved_symbols(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    unused = KALSHI_SCRIPT.replace('    odds = data["politics"]\n', '')
+    result = agent.write('one pager text ' * 20, post=lambda url, json, timeout, headers: reply(saved(unused, 'v')),
+                         lookup=Lookup(bad={'KXCR-NDAA'}))
+    assert result['review']['unresolved'][0]['symbol'] == 'KXCR-NDAA'
