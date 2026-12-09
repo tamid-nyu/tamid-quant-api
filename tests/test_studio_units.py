@@ -1,0 +1,115 @@
+"""Unit tests for the platform pieces that need no database: interface checks, one-pager text, agent loop."""
+import json
+import sys
+from pathlib import Path
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio import agent, interface, onepager  # noqa: E402
+
+FIX = Path(__file__).with_name('fixtures')
+
+
+def ids(checks):
+    return {c['id']: c['ok'] for c in checks}
+
+
+def test_template_passes_every_check():
+    checks, spec, params = interface.check(interface.TEMPLATE)
+    assert interface.passed(checks), checks
+    assert spec[0]['name'] == 'prices' and params == {'lookback': 200}
+
+
+@pytest.mark.parametrize('bad, failing', [
+    ('import os\n' + interface.TEMPLATE, 'imports'),
+    (interface.TEMPLATE + '\nx = open("/etc/passwd")\n', 'sandbox'),
+    (interface.TEMPLATE + '\nx = ().__class__.__bases__\n', 'sandbox'),
+    (interface.TEMPLATE.replace('def positions(data: dict[str, pd.DataFrame], params: dict)', 'def positions(data)'), 'entrypoint'),
+    (interface.TEMPLATE.replace('"source": "yahoo"', '"source": "bloomberg"'), 'data'),
+    (interface.TEMPLATE.replace('"tradable": True', '"tradable": False'), 'data'),
+    (interface.TEMPLATE.replace('PARAMS = {\n    "lookback": 200,\n}', 'PARAMS = dict(lookback=200)'), 'params'),
+    ('def positions(:\n', 'syntax'),
+])
+def test_bad_scripts_fail_the_right_check(bad, failing):
+    checks, _, _ = interface.check(bad)
+    assert ids(checks)[failing] is False
+
+
+def test_unused_dataset_is_flagged():
+    script = interface.TEMPLATE.replace('PARAMS = {', 'PARAMS = {\n    "unused": 1,').replace(
+        '"description": "Daily closes for the traded instrument",\n    },',
+        '"description": "Daily closes for the traded instrument",\n    },\n    {"name": "vix", "source": "yahoo", '
+        '"symbols": ["^VIX"], "fields": ["close"], "frequency": "1d", "start": "2015-01-01"},')
+    checks, spec, _ = interface.check(script)
+    assert [d['name'] for d in spec] == ['prices', 'vix']
+    assert ids(checks)['data_used'] is False
+
+
+def test_replace_literal_round_trips():
+    new = interface.replace_literal(interface.TEMPLATE, 'PARAMS', {'lookback': 50, 'flag': True})
+    checks, _, params = interface.check(new)
+    assert interface.passed(checks) and params == {'lookback': 50, 'flag': True}
+    spec = interface.check(interface.TEMPLATE)[1]
+    spec[0]['end'] = None
+    spec[0]['symbols'] = ['SPY', 'QQQ']
+    new = interface.replace_literal(new, 'DATA', spec)
+    assert interface.check(new)[1][0]['symbols'] == ['SPY', 'QQQ']
+
+
+def test_pdf_and_docx_one_pagers_extract():
+    for name in ('jedi.pdf', 'jedi.docx'):
+        text, source = onepager.extract(name, (FIX / name).read_bytes())
+        assert 'JEDI' in text and 'Kalshi' in text, name
+        assert source['kind'] == name.split('.')[-1] and len(source['sha256']) == 64
+
+
+def test_rejects_empty_and_unknown_files():
+    with pytest.raises(onepager.OnePagerError):
+        onepager.extract('x.pdf', b'')
+    with pytest.raises(onepager.OnePagerError):
+        onepager.extract('x.png', b'\x89PNG....')
+    with pytest.raises(onepager.OnePagerError):
+        onepager.from_text('too short')
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.text = status, body, json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+def tool_reply(script, tid='t1'):
+    return FakeResponse(200, {'content': [{'type': 'tool_use', 'id': tid, 'name': 'save_strategy', 'input': {
+        'name': 'JEDI', 'summary': 's', 'thesis': 't', 'at_a_glance': {'asset_class': 'US equities'},
+        'script': script, 'review': {'missing': [], 'assumptions': ['a'], 'questions': []}}}],
+        'usage': {'input_tokens': 10, 'output_tokens': 20}})
+
+
+def test_agent_repairs_a_failing_script_once(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(json)
+        return tool_reply('import os\n' + interface.TEMPLATE if len(calls) == 1 else interface.TEMPLATE, f't{len(calls)}')
+
+    result = agent.write('one pager text ' * 20, post=post)
+    assert len(calls) == 2
+    assert calls[0]['tool_choice'] == {'type': 'tool', 'name': 'save_strategy'}
+    assert calls[1]['messages'][-1]['content'][0]['is_error'] is True
+    assert interface.passed(result['checks']) and result['usage'] == {'input_tokens': 20, 'output_tokens': 40}
+    assert result['model'] == agent.ANTHROPIC_MODEL
+
+
+def test_agent_reports_missing_credit_as_unavailable(monkeypatch):
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.setenv('AI_GATEWAY_API_KEY', 'x')
+
+    def post(url, json, timeout, headers):
+        assert url == agent.GATEWAY_URL and json['model'] == 'anthropic/claude-opus-5.5'
+        return FakeResponse(403, {'error': {'message': 'Free tier users do not have access to this model.'}})
+
+    with pytest.raises(agent.AgentUnavailable):
+        agent.write('x' * 200, post=post)
