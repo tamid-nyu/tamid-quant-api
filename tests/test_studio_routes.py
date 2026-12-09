@@ -67,6 +67,17 @@ def test_only_members_get_a_code(client):
     assert sent == {}
 
 
+def test_access_list_admits_someone_not_on_the_member_list(client):
+    c, sent, _ = client
+    from studio import db
+    db.run("insert into access_list (email, first_name, last_name, label) values (%s, %s, %s, %s)",
+           ('guest@nyu.edu', 'Gia', 'G', 'Quant'))
+    headers = sign_in(c, sent, 'guest@nyu.edu')
+    me = c.get('/platform/me', headers=headers)
+    assert me.status_code == 200, me.text
+    assert me.json()['first_name'] == 'Gia' and me.json()['semester'] == 'Quant'
+
+
 def test_wrong_code_then_lockout(client):
     c, sent, _ = client
     c.post('/platform/auth/code', json={'email': 'member@nyu.edu'})

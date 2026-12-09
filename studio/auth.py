@@ -1,4 +1,5 @@
-"""Member sign-in: only people on TAMID's member or board list (the TAMID site database).
+"""Member sign-in: only people on TAMID's member or board list (the TAMID site database),
+or on the platform's own access list (access_list table).
 
 Web: email -> 6-digit code (Gmail) -> session token (30 days).
 MCP: a signed-in member creates a personal token; MCP clients send it as a bearer token.
@@ -61,9 +62,21 @@ def roster_lookup(email):
     return None
 
 
+def access_list_lookup(email):
+    """Return the person if a board member added this email to the platform's own access list, else None."""
+    row = db.one('select first_name, last_name, label from access_list where email = %s', (email,))
+    if not row:
+        return None
+    return {'first_name': row['first_name'], 'last_name': row['last_name'], 'semester': row['label']}
+
+
+def member_lookup(email):
+    return access_list_lookup(email) or roster_lookup(email)
+
+
 def request_code(email, send):
     email = normalize(email)
-    person = roster_lookup(email)
+    person = member_lookup(email)
     if person is None:
         raise HTTPException(403, {'code': 'not_member', 'message': 'This email is not on the TAMID member list'})
     recent = db.one("select count(*) as n from sign_in_codes where email = %s and created_at > now() - interval '1 hour'",
