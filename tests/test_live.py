@@ -109,6 +109,10 @@ def test_runner_live_mode_reports_the_last_bar():
     assert not bad['ok'] and bad['stage'] == 'output'
 
 
+def test_ticks_refresh_data_within_the_cadence():
+    assert live.FRESH <= timedelta(minutes=5)
+
+
 def test_due_boundaries():
     at = datetime(2026, 12, 9, 21, 30, tzinfo=timezone.utc)
     assert live.boundary('day', at) == datetime(2026, 12, 8, 22, tzinfo=timezone.utc)

@@ -33,7 +33,9 @@ router = APIRouter(prefix='/platform', tags=['Platform: live paper trading'])
 LIVE_LIMIT = int(os.getenv('LIVE_LIMIT', '3'))
 DAILY_HOUR_UTC = int(os.getenv('LIVE_DAILY_HOUR_UTC', '22'))
 INTRADAY = ('1m', '5m', '1h')
-FRESH = timedelta(minutes=20)
+# A tick re-pulls its data unless another tick pulled the same request moments ago; an hourly tick must never
+# reuse a pull from before the newest bar closed.
+FRESH = timedelta(minutes=2)
 LOCK = timedelta(seconds=sandbox.WALL_SECONDS + 240)
 REQUIRED_CHECKS = ('syntax', 'imports', 'sandbox', 'entrypoint', 'data', 'params')
 DEFAULTS = {'fee_bps': 1.0, 'slippage_bps': 5.0, 'max_leverage': 2.0, 'rebalance_band': 0.05}
