@@ -36,6 +36,9 @@ DATA_ROUNDS = 2      # rounds of "these symbols do not pull, here are real ones"
 SAVE_HEADROOM_S = 130  # a full save_strategy reply can take this long; stop searching before then
 FIX_HEADROOM_S = 45
 MAX_TURNS = 20       # hard stop on model turns, whatever the model does
+TRIAL_HEADROOM_S = 40  # a dry run of the script in the sandbox (data pull + run) fits in this
+TRIAL_WALL_S = 60
+TRIAL_STAGES = ('setup', 'script', 'output')  # failures the script's own code causes
 
 
 class AgentUnavailable(RuntimeError):
@@ -292,8 +295,11 @@ def data_feedback(problems, lookup):
     return '\n'.join(lines)
 
 
-def write(one_pager_text, oidc_token=None, post=None, lookup=None):
-    """Return a dict with the strategy fields plus checks, model and token usage."""
+def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
+    """Return a dict with the strategy fields plus checks, model and token usage.
+
+    trial(script, wall) runs the script once on its real data in the sandbox and returns the runner's
+    result; a crash goes back to the model for one repair."""
     lookup = lookup or symbols
     started = time.time()
     deadline = started + BUDGET_S
@@ -304,7 +310,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
     usage = {'input_tokens': 0, 'output_tokens': 0}
     model, out, checks, data_spec, params = None, None, [], None, None
     problems, cache = [], {}
-    lookups = repairs = rounds = since = turns = 0
+    lookups = repairs = rounds = since = turns = trials = run_repairs = 0
+    tried = None  # the last dry run's result
     fixing = False  # a data round is open: the model owes fix_symbols or save_strategy
     while turns < MAX_TURNS:
         turns += 1
@@ -355,7 +362,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
         else:
             candidate, fix_errors = apply_fix(out, final.get('input') or {})
         if candidate is not None:
-            out = candidate
+            out, tried = candidate, None
         script = (out or {}).get('script') or ''
         checks, data_spec, params = interface.check(script)
         feedback = None
@@ -374,6 +381,19 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
             if problems and (parts or rounds < DATA_ROUNDS and left() > FIX_HEADROOM_S):
                 rounds += 0 if parts else 1
                 parts.append(data_feedback(problems, lookup))
+            if trial and not parts and not problems and runnable(checks) and trials < 2 \
+                    and left() > TRIAL_HEADROOM_S:
+                trials += 1
+                try:
+                    tried = trial(script, int(min(TRIAL_WALL_S, left() - 20)))
+                except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
+                    tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
+                if tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES \
+                        and run_repairs < 1 and left() > SAVE_HEADROOM_S * 0.75:
+                    run_repairs += 1
+                    parts.append(f"A dry run of the script on its real data failed at {tried['stage']}: "
+                                 f"{tried.get('error')}\n{str(tried.get('detail') or '')[-1500:]}\n"
+                                 'Fix the script and call save_strategy again with the full result.')
             if fix_errors and parts:
                 parts.insert(0, '\n'.join(fix_errors))
             feedback = '\n\n'.join(parts) or None
@@ -396,6 +416,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
             review['missing'] = list(review.get('missing') or []) + [
                 {'section': 'Data Requirements',
                  'detail': f"{u['source']} {u['symbol'] or u['name']} does not pull: {u['detail']}"} for u in unresolved]
+    if tried is not None:
+        review['trial'] = {k: tried.get(k) for k in ('ok', 'stage', 'error')}
     return {
         'name': (out.get('name') or 'Untitled strategy')[:120],
         'summary': (out.get('summary') or '')[:300],

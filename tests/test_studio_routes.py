@@ -36,7 +36,7 @@ def client(monkeypatch):
     monkeypatch.setattr(mailer, 'send_code', lambda to, code, first='': sent.__setitem__(to, code))
     state = {'mode': 'ok'}
 
-    def fake_write(text, oidc=None, post=None):
+    def fake_write(text, oidc=None, post=None, **kw):
         if state['mode'] == 'unavailable':
             raise agent.AgentUnavailable('Free tier')
         checks, spec, params = interface.check(interface.TEMPLATE)

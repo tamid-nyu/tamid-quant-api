@@ -292,3 +292,46 @@ def test_an_unrepaired_advisory_check_still_reports_unresolved_symbols(monkeypat
     result = agent.write('one pager text ' * 20, post=lambda url, json, timeout, headers: reply(saved(unused, 'v')),
                          lookup=Lookup(bad={'KXCR-NDAA'}))
     assert result['review']['unresolved'][0]['symbol'] == 'KXCR-NDAA'
+
+
+def test_a_dry_run_crash_goes_back_for_one_repair(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    broken = interface.TEMPLATE.replace('    return trend', '    mu, sd = close.mean()\n    return trend')
+    calls, runs = [], []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        return reply(saved(broken if len(calls) == 1 else interface.TEMPLATE, f'v{len(calls)}'))
+
+    def trial(script, wall):
+        runs.append(wall)
+        if 'mu, sd' in script:
+            return {'ok': False, 'stage': 'script', 'error': 'ValueError: too many values to unpack (expected 2)',
+                    'detail': 'line 22 in positions'}
+        return {'ok': True, 'metrics': {}}
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
+    feedback = calls[1]['messages'][-1]['content'][-1]['content']
+    assert 'dry run' in feedback and 'too many values to unpack' in feedback and 'line 22' in feedback
+    assert len(calls) == 2 and len(runs) == 2 and all(w <= agent.TRIAL_WALL_S for w in runs)
+    assert 'mu, sd' not in result['script'] and result['review']['trial'] == {'ok': True, 'stage': None, 'error': None}
+
+
+def test_dry_run_trouble_never_costs_the_draft(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(1)
+        return reply(saved(interface.TEMPLATE, f'v{len(calls)}'))
+
+    def no_sandbox(script, wall):
+        raise RuntimeError('no OIDC token')
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=no_sandbox)
+    assert len(calls) == 1 and interface.passed(result['checks']) and result['review']['trial']['stage'] == 'sandbox'
+
+    def slow(script, wall):  # a run that hits the dry run's short limit is not sent back as a bug
+        return {'ok': False, 'stage': 'limits', 'error': 'The script ran longer than 60 seconds'}
+    calls.clear()
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=slow)
+    assert len(calls) == 1 and result['review']['trial']['stage'] == 'limits'

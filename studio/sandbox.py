@@ -81,9 +81,12 @@ def image(cl, rebuild=False):
     return row['snapshot_id'] if row else build_image(cl)
 
 
-def run(job, script, frames, oidc=None):
-    """Run one backtest. frames maps file name -> gzipped CSV bytes. Returns (result dict, sandbox info)."""
+def run(job, script, frames, oidc=None, wall=None):
+    """Run one backtest. frames maps file name -> gzipped CSV bytes. Returns (result dict, sandbox info).
+
+    wall shortens the wall-clock limit (a dry run); it never lengthens it."""
     from vercel.sandbox import NetworkPolicy, SandboxResources, SnapshotSource
+    WALL_SECONDS = min(int(wall), globals()['WALL_SECONDS']) if wall else globals()['WALL_SECONDS']  # noqa: N806
     cl = client(oidc)
     info = {'vcpus': VCPUS, 'memory_mb': VM_MEMORY_MB, 'wall_seconds': WALL_SECONDS, 'network': 'deny-all'}
     started = time.time()
