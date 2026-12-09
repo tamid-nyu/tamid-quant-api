@@ -20,6 +20,7 @@ ticks every hour. The Vercel cron (GET /platform/cron/live, CRON_SECRET) runs ho
 """
 import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import requests
@@ -319,6 +320,17 @@ def due(dep, at=None):
     return dep['status'] == 'active' and (dep['checked_at'] is None or dep['checked_at'] < boundary(dep['cadence'], at))
 
 
+def current_frame(row, waits=(0, 5, 10, 20, 30)):
+    """The stored frame for a just-pulled row. Blob storage can serve the previous object for up to a minute after
+    an overwrite, so read until the frame reaches the row's last_at; a stale frame would hide the newest bar."""
+    for wait in waits:
+        time.sleep(wait)
+        raw = datasets.read_frame(row)
+        if row['last_at'] is None or datasets.decode(raw).index[-1] >= row['last_at']:
+            return raw
+    raise datasets.DataError(f"{row['name']}: storage still serves data older than {row['last_at']}")
+
+
 def fresh_frames(dep):
     """Refresh each DATA entry through today (end removed), via the shared catalog. Returns (job_data, frames)."""
     job_data, frames = [], {}
@@ -330,7 +342,7 @@ def fresh_frames(dep):
         if row['status'] != 'ready':
             raise datasets.DataError(f"{d.get('name')}: {row['error'] or 'data is ' + row['status']}")
         file = f"{d['name']}.csv.gz"
-        frames[file] = datasets.read_frame(row)
+        frames[file] = current_frame(row)
         job_data.append({'name': d['name'], 'file': file, 'source': row['source'], 'tradable': bool(d.get('tradable'))})
     return job_data, frames
 
