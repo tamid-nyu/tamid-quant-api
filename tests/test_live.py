@@ -113,6 +113,17 @@ def test_ticks_refresh_data_within_the_cadence():
     assert live.FRESH <= timedelta(minutes=5)
 
 
+def test_stale_storage_reads_are_retried(monkeypatch):
+    old, new = frame(100), frame(101)
+    reads = [datasets.encode(old), datasets.encode(new)]
+    monkeypatch.setattr(datasets, 'read_frame', lambda row: reads.pop(0))
+    row = {'name': 'x', 'last_at': new.index[-1].to_pydatetime()}
+    assert datasets.decode(live.current_frame(row, waits=(0, 0))).index[-1] == new.index[-1]
+    reads[:] = [datasets.encode(old)] * 2
+    with pytest.raises(datasets.DataError):
+        live.current_frame(row, waits=(0, 0))
+
+
 def test_due_boundaries():
     at = datetime(2026, 12, 9, 21, 30, tzinfo=timezone.utc)
     assert live.boundary('day', at) == datetime(2026, 12, 8, 22, tzinfo=timezone.utc)
