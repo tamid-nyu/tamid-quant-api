@@ -2,7 +2,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 300,
-      "excludeFiles": "{.venv/**,engine/**/tests/**,engine/**/*.png}"
+      "excludeFiles": "{.venv/**,engine/**/tests/**,engine/**/*.png,tests/**}"
     }
   },
   "rewrites": [

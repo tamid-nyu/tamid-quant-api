@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from strategies.kalshi_tail.results import dashboard,dataset,records
 app=FastAPI(title='TAMID Quant API',version='1.0.0',description='Shared research API. Public reads; authenticated writes. Research simulations, no order execution.')
-app.add_middleware(CORSMiddleware,allow_origins=['https://kalshi-tail-web.vercel.app','http://localhost:3000'],allow_methods=['GET','POST','DELETE'],allow_headers=['Authorization','Content-Type'])
+app.add_middleware(CORSMiddleware,allow_origins=['https://kalshi-tail-web.vercel.app','https://tamid-quant.vercel.app','http://localhost:3000'],allow_methods=['GET','POST','PATCH','DELETE'],allow_headers=['Authorization','Content-Type'])
 @app.exception_handler(ValueError)
 async def bad_value(request:Request,exc:ValueError):
     return JSONResponse(status_code=422,content={'detail':str(exc)})
@@ -48,3 +48,5 @@ from strategies.kalshi_tail.runs import router as runs_router
 app.include_router(runs_router)
 from shared.catalog import router as catalog_router
 app.include_router(catalog_router)
+from studio.routes import router as platform_router
+app.include_router(platform_router)
