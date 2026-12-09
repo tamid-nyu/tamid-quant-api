@@ -1,7 +1,10 @@
 """The strategy-writing agent: one TAMID one-pager in, one interface-v1 strategy script out.
 
-Model: Claude Opus 5.5. Default route is the Vercel AI Gateway authenticated with the function's
-OIDC token (no stored key). If ANTHROPIC_API_KEY is set, the Anthropic API is called directly instead.
+Routes, first match wins:
+- ANTHROPIC_API_KEY: Claude Opus 5.5 on the Anthropic API.
+- DEEPSEEK_API_KEY: DeepSeek (deepseek-chat) on DeepSeek's Anthropic-compatible API.
+- otherwise the Vercel AI Gateway, authenticated with the function's OIDC token (no stored key).
+AGENT_MODEL overrides the model name on any route.
 """
 import json
 import os
@@ -13,7 +16,10 @@ GATEWAY_URL = 'https://ai-gateway.vercel.sh/v1/messages'
 ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages'
 GATEWAY_MODEL = 'anthropic/claude-opus-5.5'
 ANTHROPIC_MODEL = 'claude-opus-5-5'
+DEEPSEEK_URL = 'https://api.deepseek.com/anthropic/v1/messages'
+DEEPSEEK_MODEL = 'deepseek-chat'
 MAX_TOKENS = 16000
+DEEPSEEK_MAX_TOKENS = 8000  # deepseek-chat's output cap
 
 
 class AgentUnavailable(RuntimeError):
@@ -103,6 +109,9 @@ def route(oidc_token=None):
     key = os.getenv('ANTHROPIC_API_KEY')
     if key:
         return ANTHROPIC_URL, {'x-api-key': key}, os.getenv('AGENT_MODEL') or ANTHROPIC_MODEL
+    key = os.getenv('DEEPSEEK_API_KEY')
+    if key:
+        return DEEPSEEK_URL, {'x-api-key': key}, os.getenv('AGENT_MODEL') or DEEPSEEK_MODEL
     token = oidc_token or os.getenv('AI_GATEWAY_API_KEY') or os.getenv('VERCEL_OIDC_TOKEN')
     if not token:
         try:
@@ -117,7 +126,8 @@ def route(oidc_token=None):
 
 def call(messages, oidc_token=None, post=None):
     url, auth, model = route(oidc_token)
-    body = {'model': model, 'max_tokens': MAX_TOKENS, 'system': SYSTEM, 'messages': messages,
+    body = {'model': model, 'max_tokens': DEEPSEEK_MAX_TOKENS if url == DEEPSEEK_URL else MAX_TOKENS,
+            'system': SYSTEM, 'messages': messages,
             'tools': [TOOL], 'tool_choice': {'type': 'tool', 'name': 'save_strategy'}}
     r = (post or requests.post)(url, json=body, timeout=280,
                                 headers={**auth, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'})

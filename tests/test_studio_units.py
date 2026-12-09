@@ -105,6 +105,7 @@ def test_agent_repairs_a_failing_script_once(monkeypatch):
 
 def test_agent_reports_missing_credit_as_unavailable(monkeypatch):
     monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     monkeypatch.setenv('AI_GATEWAY_API_KEY', 'x')
 
     def post(url, json, timeout, headers):
@@ -113,3 +114,12 @@ def test_agent_reports_missing_credit_as_unavailable(monkeypatch):
 
     with pytest.raises(agent.AgentUnavailable):
         agent.write('x' * 200, post=post)
+
+
+def test_route_uses_deepseek_when_its_key_is_set(monkeypatch):
+    from studio import agent
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('AGENT_MODEL', raising=False)
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'k')
+    url, auth, model = agent.route()
+    assert url == agent.DEEPSEEK_URL and auth == {'x-api-key': 'k'} and model == 'deepseek-chat'
