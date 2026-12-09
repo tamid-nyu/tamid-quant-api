@@ -55,3 +55,5 @@ app.include_router(social_router)
 
 from studio.backtests import router as backtests_router
 app.include_router(backtests_router)
+from studio.live import router as live_router
+app.include_router(live_router)
