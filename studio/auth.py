@@ -1,5 +1,5 @@
 """Member sign-in: only people on TAMID's member or board list (the TAMID site database),
-or on the platform's own access list (access_list table).
+on the platform's own access list (access_list table), or on the TAMID Quant list below.
 
 Web: email -> 6-digit code (Gmail) -> session token (30 days).
 MCP: a signed-in member creates a personal token; MCP clients send it as a bearer token.
@@ -22,6 +22,13 @@ CODE_TTL = timedelta(minutes=10)
 SESSION_TTL = timedelta(days=30)
 CODES_PER_HOUR = 5
 MAX_ATTEMPTS = 5
+
+# TAMID Quant team members who are not on the TAMID member or board lists. This repository is public,
+# so an entry holds the SHA-256 of the lowercased, trimmed sign-in email, never the address itself.
+QUANT_MEMBERS = (
+    {'email_sha256': '35429da440cfad38b9cb3e926b3edf976ff54c93067e76c7d46c4004edfc8775',
+     'first_name': 'Marcos', 'last_name': 'Garay', 'github': 'marcosfgaray', 'label': 'TAMID Quant'},
+)
 
 
 def now():
@@ -70,8 +77,17 @@ def access_list_lookup(email):
     return {'first_name': row['first_name'], 'last_name': row['last_name'], 'semester': row['label']}
 
 
+def quant_lookup(email):
+    """Return the person if the email's hash is on the TAMID Quant list (QUANT_MEMBERS), else None."""
+    h = digest(email.strip().lower())
+    for x in QUANT_MEMBERS:
+        if hmac.compare_digest(x['email_sha256'], h):
+            return {'first_name': x['first_name'], 'last_name': x['last_name'], 'semester': x['label']}
+    return None
+
+
 def member_lookup(email):
-    return access_list_lookup(email) or roster_lookup(email)
+    return access_list_lookup(email) or roster_lookup(email) or quant_lookup(email)
 
 
 def request_code(email, send):

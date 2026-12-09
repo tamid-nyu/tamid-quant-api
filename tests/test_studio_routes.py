@@ -78,6 +78,21 @@ def test_access_list_admits_someone_not_on_the_member_list(client):
     assert me.json()['first_name'] == 'Gia' and me.json()['semester'] == 'Quant'
 
 
+def test_quant_list_admits_someone_not_on_the_member_list(client, monkeypatch):
+    c, sent, _ = client
+    from studio import auth
+    email = 'quant.person@example.edu'
+    assert c.post('/platform/auth/code', json={'email': email}).status_code == 403
+    monkeypatch.setattr(auth, 'QUANT_MEMBERS', auth.QUANT_MEMBERS + (
+        {'email_sha256': auth.digest(email), 'first_name': 'Quinn', 'last_name': 'Tester',
+         'github': 'quinn-tester', 'label': 'TAMID Quant'},))
+    assert all('@' not in str(v) for x in auth.QUANT_MEMBERS for v in x.values())
+    assert c.post('/platform/auth/code', json={'email': '  Quant.Person@Example.edu '}).status_code == 200
+    r = c.post('/platform/auth/verify', json={'email': email, 'code': sent[email]})
+    assert r.status_code == 200
+    assert r.json()['member']['first_name'] == 'Quinn' and r.json()['member']['semester'] == 'TAMID Quant'
+
+
 def test_wrong_code_then_lockout(client):
     c, sent, _ = client
     c.post('/platform/auth/code', json={'email': 'member@nyu.edu'})
