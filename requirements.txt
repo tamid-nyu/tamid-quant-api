@@ -5,6 +5,6 @@ scipy==1.17.1
 requests==2.32.5
 PyYAML==6.0.3
 python-multipart==0.0.22
-vercel>=0.5.0,<1
+vercel>=0.13.4,<1
 psycopg[binary]==3.3.10
 pypdf==7.3.1
