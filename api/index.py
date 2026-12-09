@@ -52,3 +52,6 @@ from studio.routes import router as platform_router
 app.include_router(platform_router)
 from studio.social import router as social_router
 app.include_router(social_router)
+
+from studio.backtests import router as backtests_router
+app.include_router(backtests_router)
