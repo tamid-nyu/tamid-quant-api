@@ -104,6 +104,17 @@ def pull_dataset(body: DataRequest, member=Depends(auth.current_member)):
     return {**datasets.out(row), 'origin': 'pulled'}
 
 
+def unresolved(strategy, d, row):
+    """Symbols of a DATA entry the agent could not find at their source, while that entry has no data.
+
+    Each comes with up to three real candidates to swap in. Editing the symbol away clears it."""
+    if row and row['status'] == 'ready':
+        return []
+    symbols = set(d.get('symbols') or [])
+    return [u for u in ((strategy.get('review') or {}).get('unresolved') or [])
+            if u.get('name') == d.get('name') and (u.get('symbol') is None or u.get('symbol') in symbols)]
+
+
 def data_status(strategy):
     items = []
     for d in strategy['data_spec'] or []:
@@ -111,7 +122,8 @@ def data_status(strategy):
         items.append({'name': d.get('name'), 'source': d.get('source'), 'symbols': d.get('symbols'),
                       'frequency': d.get('frequency'), 'tradable': bool(d.get('tradable')),
                       'dataset': datasets.out(row) if row else None,
-                      'stale': bool(row and datasets.stale(row))})
+                      'stale': bool(row and datasets.stale(row)),
+                      'unresolved': unresolved(strategy, d, row)})
     return items
 
 

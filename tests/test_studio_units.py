@@ -1,4 +1,5 @@
 """Unit tests for the platform pieces that need no database: interface checks, one-pager text, agent loop."""
+import copy
 import json
 import sys
 from pathlib import Path
@@ -87,20 +88,162 @@ def tool_reply(script, tid='t1'):
         'usage': {'input_tokens': 10, 'output_tokens': 20}})
 
 
+class Lookup:
+    """Offline stand-in for studio.symbols: every symbol pulls unless listed in bad."""
+    def __init__(self, bad=(), candidates=()):
+        self.bad, self.cands, self.searches, self.validations = set(bad), list(candidates), [], 0
+
+    def search(self, source, query, limit=10):
+        self.searches.append((source, query))
+        return {'source': source, 'query': query, 'results': self.cands}
+
+    def check(self, source, symbols, frequency='1d', start=None, end=None, cache=None):
+        return {'source': source, 'results': [{'symbol': s, 'ok': s not in self.bad} for s in symbols]}
+
+    def validate(self, spec, cache=None):
+        self.validations += 1
+        return [{'name': d['name'], 'source': d['source'], 'symbol': s, 'detail': f"{d['source']} has no market {s}",
+                 'description': d.get('description', '')} for d in spec for s in d['symbols'] if s in self.bad]
+
+    def candidates(self, problem, limit=5):
+        return self.cands[:limit]
+
+
 def test_agent_repairs_a_failing_script_once(monkeypatch):
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
     calls = []
 
     def post(url, json, timeout, headers):
-        calls.append(json)
+        calls.append(copy.deepcopy(json))
         return tool_reply('import os\n' + interface.TEMPLATE if len(calls) == 1 else interface.TEMPLATE, f't{len(calls)}')
 
-    result = agent.write('one pager text ' * 20, post=post)
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup())
     assert len(calls) == 2
-    assert calls[0]['tool_choice'] == {'type': 'tool', 'name': 'save_strategy'}
+    assert 'tool_choice' not in calls[0]
+    assert {t['name'] for t in calls[0]['tools']} == {'search_symbols', 'check_symbols', 'save_strategy'}
     assert calls[1]['messages'][-1]['content'][0]['is_error'] is True
     assert interface.passed(result['checks']) and result['usage'] == {'input_tokens': 20, 'output_tokens': 40}
-    assert result['model'] == agent.ANTHROPIC_MODEL
+    assert result['model'] == agent.ANTHROPIC_MODEL and 'unresolved' not in result['review']
+
+
+KALSHI_ENTRY = '''    {
+        "name": "politics",
+        "source": "kalshi",
+        "symbols": ["KXCR-NDAA", "KXGOVTSHUTDOWN-26OCT01"],
+        "fields": ["close"],
+        "frequency": "1d",
+        "start": "2025-01-01",
+        "end": None,
+        "tradable": False,
+        "description": "Kalshi NDAA odds",
+    },
+]'''
+KALSHI_SCRIPT = interface.TEMPLATE.replace('    },\n]', '    },\n' + KALSHI_ENTRY).replace(
+    '    trend = close', '    odds = data["politics"]\n    trend = close')
+
+
+def use(name, args, tid):
+    return {'type': 'tool_use', 'id': tid, 'name': name, 'input': args}
+
+
+def reply(*blocks):
+    return FakeResponse(200, {'content': list(blocks), 'usage': {'input_tokens': 10, 'output_tokens': 20}})
+
+
+def saved(script, tid):
+    return use('save_strategy', {'name': 'JEDI', 'summary': 's', 'thesis': 't', 'at_a_glance': {}, 'script': script,
+                                 'review': {'missing': [], 'assumptions': [], 'questions': []}}, tid)
+
+
+def test_agent_searches_then_swaps_an_invented_symbol(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    assert interface.passed(interface.check(KALSHI_SCRIPT)[0])
+    lookup = Lookup(bad={'KXCR-NDAA'}, candidates=[{'symbol': 'KXNDAA-26JUL-26DEC25', 'title': 'FY2027 NDAA law'}])
+    calls = []
+    turns = [
+        lambda: reply(use('search_symbols', {'source': 'kalshi', 'query': 'ndaa'}, 's1')),
+        lambda: reply(saved(KALSHI_SCRIPT, 'v1')),
+        lambda: reply(use('fix_symbols', {'replacements': [{'old': 'KXCR-NDAA', 'new': 'KXNDAA-26JUL-26DEC25',
+                                                            'note': 'NDAA odds from the FY2027 NDAA market'}]}, 'f1')),
+    ]
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        return turns[len(calls) - 1]()
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=lookup)
+    assert len(calls) == 3 and lookup.searches == [('kalshi', 'ndaa')]
+    # The search result went back as a tool_result; the bad symbol went back with its real candidate.
+    assert calls[1]['messages'][-1]['content'][0]['tool_use_id'] == 's1'
+    feedback = calls[2]['messages'][-1]['content'][-1]
+    assert feedback['is_error'] and 'KXCR-NDAA' in feedback['content'] and 'KXNDAA-26JUL-26DEC25' in feedback['content']
+    assert any(t['name'] == 'fix_symbols' for t in calls[2]['tools'])
+    assert '"KXNDAA-26JUL-26DEC25"' in result['script'] and 'KXCR-NDAA' not in result['script']
+    assert result['data_spec'][1]['symbols'] == ['KXNDAA-26JUL-26DEC25', 'KXGOVTSHUTDOWN-26OCT01']
+    assert 'NDAA odds from the FY2027 NDAA market' in result['review']['assumptions']
+    assert 'unresolved' not in result['review'] and interface.passed(result['checks'])
+    assert result['usage'] == {'input_tokens': 30, 'output_tokens': 60}
+
+
+def test_agent_saves_the_draft_with_unresolved_symbols(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    lookup = Lookup(bad={'KXCR-NDAA'}, candidates=[{'symbol': 'KXNDAA-26JUL-26DEC25', 'title': 'FY2027 NDAA law',
+                                                    'opened': '2026-07-09', 'closes': '2026-12-25'}])
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if len(calls) == 1:
+            return reply(saved(KALSHI_SCRIPT, 'v1'))
+        # The model keeps answering with a symbol that is not in the script.
+        return reply(use('fix_symbols', {'replacements': [{'old': 'KXNOPE', 'new': 'KXNOPE2'}]}, f'f{len(calls)}'))
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=lookup)
+    assert len(calls) == 1 + agent.DATA_ROUNDS
+    assert interface.passed(result['checks'])  # the draft is saved as written
+    [u] = result['review']['unresolved']
+    assert u['name'] == 'politics' and u['symbol'] == 'KXCR-NDAA' and u['source'] == 'kalshi'
+    assert u['candidates'] == [{'symbol': 'KXNDAA-26JUL-26DEC25', 'title': 'FY2027 NDAA law',
+                                'opened': '2026-07-09', 'closes': '2026-12-25'}]
+    assert any(m['section'] == 'Data Requirements' and 'KXCR-NDAA' in m['detail'] for m in result['review']['missing'])
+
+
+def test_agent_must_save_after_enough_searches(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if json.get('tool_choice'):
+            return reply(saved(interface.TEMPLATE, 'v'))
+        return reply(use('search_symbols', {'source': 'yahoo', 'query': 'spy'}, f's{len(calls)}'))
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup())
+    assert len(calls) == agent.MAX_LOOKUPS + 1
+    assert calls[-1]['tool_choice'] == {'type': 'tool', 'name': 'save_strategy'}
+    assert interface.passed(result['checks'])
+
+
+def test_a_failed_repair_turn_keeps_the_saved_draft(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if len(calls) == 1:
+            return reply(saved(KALSHI_SCRIPT, 'v1'))
+        return FakeResponse(500, {'error': 'overloaded'})
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(bad={'KXCR-NDAA'}))
+    assert len(calls) == 2 and result['review']['unresolved'][0]['symbol'] == 'KXCR-NDAA'
+
+
+def test_fix_symbols_only_touches_quoted_symbols():
+    out = {'script': 'DATA = [{"symbols": ["AB", "ABC"]}]\nx = "AB"\ny = \'AB\'\nz = "XAB"\n', 'review': {}}
+    new, errors = agent.apply_fix(out, {'replacements': [{'old': 'AB', 'new': 'QQ'}, {'old': 'ZZ', 'new': 'Y'}]})
+    assert new['script'] == 'DATA = [{"symbols": ["QQ", "ABC"]}]\nx = "QQ"\ny = \'QQ\'\nz = "XAB"\n'
+    assert errors == ["'ZZ' is not in the script"] and out['script'].count('"AB"') == 2
+    assert new['review']['assumptions'] == ['Used QQ in place of AB, which does not exist']
 
 
 def test_agent_reports_missing_credit_as_unavailable(monkeypatch):
