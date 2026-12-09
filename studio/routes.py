@@ -117,8 +117,11 @@ def check_limit(member):
 
 def run_agent(text, member, oidc):
     """Return (fields, state). Never raises for model problems: the draft is saved either way."""
+    def trial(script, wall):
+        from studio import backtests
+        return backtests.trial(script, member['id'], oidc, wall)
     try:
-        result = agent.write(text, oidc)
+        result = agent.write(text, oidc, trial=trial)
         state, err = 'done', None
     except agent.AgentUnavailable as e:
         result, state, err = None, 'unavailable', str(e)

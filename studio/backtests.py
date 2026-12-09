@@ -206,27 +206,50 @@ def finish(run_id, **fields):
                       where id = %s returning *""", (*values, run_id))
 
 
+class DataFailed(Exception):
+    pass
+
+
+def gather(spec, member_id):
+    """Pull every DATA entry. Returns (rows, sources, frames, job datasets); raises DataFailed."""
+    rows, sources, frames, job_data = [], [], {}, []
+    for d in spec:
+        try:
+            row = datasets.pull(d, member_id)
+        except datasets.DataError as e:
+            raise DataFailed(f"{d.get('name')}: {e}")
+        if row['status'] != 'ready':
+            raise DataFailed(f"{d.get('name')}: {row['error'] or 'data is ' + row['status']}")
+        rows.append(row)
+        sources.append({'name': d['name'], 'source': row['source'], 'symbols': row['symbols'],
+                        'fields': row['fields'], 'frequency': row['frequency'], 'dataset_id': str(row['id']),
+                        'first_at': iso(row['first_at']), 'last_at': iso(row['last_at']),
+                        'pulled_at': iso(row['pulled_at']), 'rows': row['rows']})
+        file = f"{d['name']}.csv.gz"
+        frames[file] = datasets.read_frame(row)
+        job_data.append({'name': d['name'], 'file': file, 'source': row['source'], 'tradable': bool(d.get('tradable'))})
+    return rows, sources, frames, job_data
+
+
+def trial(script, member_id, oidc=None, wall=60):
+    """A dry run of a script on its real data, for the strategy agent: the runner's result dict."""
+    _, spec, params = interface.check(script)
+    try:
+        _, _, frames, job_data = gather(spec or [], member_id)
+    except DataFailed as e:
+        return {'ok': False, 'stage': 'data', 'error': str(e)}
+    job = {**DEFAULTS, 'params': params or {}, 'datasets': job_data, 'run_id': 'agent-trial'}
+    return sandbox.run(job, script, frames, oidc, wall=wall)[0]
+
+
 def execute(run, strategy, member, oidc):
     """Pull the data, run the script in the sandbox, store the result. Never raises."""
     try:
         spec = interface.check(run['script'])[1] or []
-        rows, sources, frames, job_data = [], [], {}, []
-        for d in spec:
-            try:
-                row = datasets.pull(d, member['id'])
-            except datasets.DataError as e:
-                return finish(run['id'], status='failed', stage='data', error=f"{d.get('name')}: {e}")
-            if row['status'] != 'ready':
-                return finish(run['id'], status='failed', stage='data',
-                              error=f"{d.get('name')}: {row['error'] or 'data is ' + row['status']}")
-            rows.append(row)
-            sources.append({'name': d['name'], 'source': row['source'], 'symbols': row['symbols'],
-                            'fields': row['fields'], 'frequency': row['frequency'], 'dataset_id': str(row['id']),
-                            'first_at': iso(row['first_at']), 'last_at': iso(row['last_at']),
-                            'pulled_at': iso(row['pulled_at']), 'rows': row['rows']})
-            file = f"{d['name']}.csv.gz"
-            frames[file] = datasets.read_frame(row)
-            job_data.append({'name': d['name'], 'file': file, 'source': row['source'], 'tradable': bool(d.get('tradable'))})
+        try:
+            rows, sources, frames, job_data = gather(spec, member['id'])
+        except DataFailed as e:
+            return finish(run['id'], status='failed', stage='data', error=str(e))
         db.run('update runs set dataset_ids = %s, sources = %s, stage = %s where id = %s',
                ([r['id'] for r in rows], Jsonb(sources), 'sandbox', run['id']))
         job = {**run['settings'], 'params': run['params'], 'datasets': job_data, 'run_id': str(run['id'])}
