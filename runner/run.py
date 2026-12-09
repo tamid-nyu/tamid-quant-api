@@ -134,6 +134,37 @@ def downsample(rows):
     return picked
 
 
+def live(np, pd, job, weights, prices, sym_source, log):
+    """Live (paper) mode: report only the decision on the newest bar and the newest observed prices.
+
+    The target held on the last bar of the tradable timeline is built exactly as the backtest builds it (NaN is
+    flat, missing rows hold the previous target). The API stores it as the decision and fills it at the prices
+    of the NEXT tick, so this decision never trades at a price it has seen."""
+    try:
+        timeline = prices.index
+        target = weights.reindex(columns=prices.columns).fillna(0.0)
+        target = target.reindex(timeline.union(target.index)).ffill().reindex(timeline).fillna(0.0)
+        last_px = prices.ffill().iloc[-1]
+        decided = target.iloc[-1]
+        out_prices, price_at = {}, {}
+        for s in prices.columns:
+            at = prices[s].last_valid_index()
+            p = float(last_px[s]) if at is not None else float('nan')
+            if math.isfinite(p) and p > 0:
+                out_prices[s] = p
+                price_at[s] = at.isoformat()
+        write({'ok': True, 'live': {
+            'data_at': timeline[-1].isoformat(),
+            'weights': {s: round(float(decided[s]), 6) for s in prices.columns if abs(float(decided[s])) > 1e-9},
+            'prices': out_prices,
+            'price_at': price_at,
+            'symbols': [str(s) for s in prices.columns],
+            'kalshi': [str(s) for s in prices.columns if sym_source.get(s) == 'kalshi'],
+        }, 'log': log.getvalue()[:20000]})
+    except Exception as e:  # noqa: BLE001
+        fail('live', str(e), traceback.format_exc())
+
+
 def main():
     try:
         with open(os.path.join(WORK, 'job.json')) as f:
@@ -243,6 +274,10 @@ def main():
             raise ValueError(f'Gross exposure {gross.max():.2f} exceeds the {max_lev:g}x limit at {at}')
     except Exception as e:  # noqa: BLE001
         fail('output', str(e))
+
+    if job.get('mode') == 'live':
+        live(np, pd, job, weights, prices, sym_source, log)
+        return
 
     # ------------------------------------------------------------ simulate
     try:
