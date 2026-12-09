@@ -385,3 +385,24 @@ def test_a_late_error_keeps_the_saved_draft(monkeypatch):
     result = agent.write('one pager text ' * 20, lookup=Broken(),
                          post=lambda url, json, timeout, headers: reply(saved(interface.TEMPLATE, 'v')))
     assert result['script'] == interface.TEMPLATE and interface.passed(result['checks'])
+
+
+def test_an_edit_that_breaks_the_script_falls_back_to_the_last_runnable_one(monkeypatch, capsys):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    broken = interface.TEMPLATE.replace('    return trend', '    mu, sd = close.mean()\n    return trend')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(1)
+        if len(calls) == 1:
+            return reply(saved(broken, 'v1'))
+        # Every "fix" turns DATA into an expression, which no repair undoes.
+        return reply(use('edit_script', {'edits': [{'old': 'DATA = [', 'new': 'DATA = list() + ['}]}, f'e{len(calls)}'))
+
+    def trial(script, wall):
+        return {'ok': False, 'stage': 'script', 'error': 'ValueError'}
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
+    assert result['script'] == broken and agent.runnable(result['checks'])
+    log = capsys.readouterr().out
+    assert log.startswith('agent-trace') and 'last runnable version' in log

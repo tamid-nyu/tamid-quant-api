@@ -31,7 +31,7 @@ LOOKUP_MAX_TOKENS = 1500
 # The whole write must finish inside the function's maxDuration (vercel.json: 300 s) with room for the DB.
 BUDGET_S = float(os.getenv('AGENT_BUDGET_S', '250'))
 MAX_LOOKUPS = 8      # model turns spent on searches before save_strategy is forced
-INTERFACE_REPAIRS = 1
+INTERFACE_REPAIRS = 2
 DATA_ROUNDS = 2      # rounds of "these symbols do not pull, here are real ones"
 SAVE_HEADROOM_S = 130  # a full save_strategy reply can take this long; stop searching before then
 FIX_HEADROOM_S = 45
@@ -72,6 +72,8 @@ Script interface v1:
   source is one of {json.dumps(list(interface.SOURCES))}; frequency is one of {json.dumps(interface.FREQUENCIES)}.
   Request enough history for every warm-up window (start date). Mark traded instruments "tradable": True.
 - Top-level PARAMS: a dict literal holding every number from Key Parameters and Entry/Exit Logic.
+- DATA and PARAMS are plain literals the platform reads without running the script: symbols and fields
+  are lists of strings written out in full; no variables, joins, comprehensions or function calls.
 - def positions(data, params) -> pandas.DataFrame.
 {interface.SPEC['contract']}
 - Allowed imports: {', '.join(interface.SPEC['allowed_imports'])}. Nothing else (no I/O, no network, no os/sys).
@@ -339,6 +341,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
     problems, cache = [], {}
     lookups = repairs = rounds = since = turns = trials = run_repairs = 0
     tried = None  # the last dry run's result
+    best = None   # the last saved version whose script can run, if a later edit breaks it
+    trace = []    # one compact entry per turn, printed to the function log
     fixing = False  # a round is open: the model owes a fix (fix_symbols / edit_script) or save_strategy
     owed, edit_retries = 'fix_symbols', 0
     try:
@@ -362,6 +366,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
             for k in usage:
                 usage[k] += int(u.get(k) or 0)
             uses = [b for b in content if b.get('type') == 'tool_use']
+            trace.append({'turn': turns, 'force': force, 's': round(time.time() - started),
+                          'out': u.get('output_tokens'), 'tools': [b.get('name') for b in uses]})
             if not uses:
                 if out is not None and not fixing:
                     break
@@ -402,6 +408,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                 out, tried = candidate, None
             script = (out or {}).get('script') or ''
             checks, data_spec, params = interface.check(script)
+            if out is not None and runnable(checks):
+                best = copy.deepcopy(out)
             feedback = None
             if out is None:
                 feedback = fix_errors[0]
@@ -432,6 +440,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                         tried = trial(script, int(min(TRIAL_WALL_S, left() - 20)))
                     except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
                         tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
+                    trace[-1]['trial'] = f"{tried.get('ok')} {tried.get('stage') or ''} {str(tried.get('error') or '')[:120]}"
                     if tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES \
                             and run_repairs < 1 and left() > SAVE_HEADROOM_S * 0.75:
                         run_repairs += 1
@@ -445,6 +454,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                 feedback = '\n\n'.join(parts) or None
             if feedback is None:
                 break
+            trace[-1]['feedback'] = feedback[:240]
             fixing, since = out is not None, 0
             messages += [{'role': 'assistant', 'content': content},
                          {'role': 'user', 'content': results + [_result(final, feedback, True)]}]
@@ -454,6 +464,12 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
         if not (out or {}).get('script'):
             raise
         checks, data_spec, params = interface.check(out['script'])
+        trace.append({'error': 'late error kept the draft'})
+    if out is not None and best is not None and not runnable(checks):
+        out = best  # a later edit broke a script that could run: keep the one that could
+        checks, data_spec, params = interface.check(out['script'])
+        trace.append({'kept': 'last runnable version'})
+    print('agent-trace', json.dumps(trace, default=str)[:6000])
     out = out or {}
     review = copy.deepcopy(out.get('review') or {})
     try:
