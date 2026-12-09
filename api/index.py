@@ -50,3 +50,5 @@ from shared.catalog import router as catalog_router
 app.include_router(catalog_router)
 from studio.routes import router as platform_router
 app.include_router(platform_router)
+from studio.social import router as social_router
+app.include_router(social_router)
