@@ -38,7 +38,8 @@ FIX_HEADROOM_S = 45
 MAX_TURNS = 20       # hard stop on model turns, whatever the model does
 TRIAL_HEADROOM_S = 40  # a dry run of the script in the sandbox (data pull + run) fits in this
 TRIAL_WALL_S = 60
-RUN_REPAIRS = 2      # dry-run repairs: a crash, and a script that never takes a position
+RUN_REPAIRS = 4      # dry-run repairs (crashes, never taking a position) while time allows
+RUN_REPAIR_HEADROOM_S = 60
 TRIAL_STAGES = ('setup', 'script', 'output')  # failures the script's own code causes
 
 
@@ -224,6 +225,14 @@ def runnable(checks):
     return bool(checks) and all(c['ok'] for c in checks if c['id'] not in ADVISORY_CHECKS)
 
 
+def grade(tried):
+    """How well a dry run went: 2 traded, 1 ran but never held a position, 0 failed or not run."""
+    if not tried or not tried.get('ok'):
+        return 0
+    m = tried.get('metrics') or {}
+    return 2 if m.get('trades') or m.get('exposure') else 1
+
+
 def _timeout(deadline, floor=20):
     return max(floor, min(280, deadline - time.time()))
 
@@ -343,6 +352,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
     lookups = repairs = rounds = since = turns = trials = run_repairs = 0
     tried = None  # the last dry run's result
     best = None   # the last saved version whose script can run, if a later edit breaks it
+    proven = (None, None)  # the version whose dry run went best, with that dry run
     trace = []    # one compact entry per turn, printed to the function log
     fixing = False  # a round is open: the model owes a fix (fix_symbols / edit_script) or save_strategy
     owed, edit_retries = 'fix_symbols', 0
@@ -441,11 +451,13 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                         tried = trial(script, int(min(TRIAL_WALL_S, left() - 20)))
                     except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
                         tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
+                    if tried and grade(tried) > grade(proven[1]):
+                        proven = (copy.deepcopy(out), tried)
                     trace[-1]['trial'] = f"{tried.get('ok')} {tried.get('stage') or ''} {str(tried.get('error') or '')[:120]}"
                     m = (tried or {}).get('metrics') or {}
                     crashed = tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES
                     flat = tried and tried.get('ok') and m.get('bars') and not m.get('exposure') and not m.get('trades')
-                    if (crashed or flat) and run_repairs < RUN_REPAIRS and left() > SAVE_HEADROOM_S * 0.75:
+                    if (crashed or flat) and run_repairs < RUN_REPAIRS and left() > RUN_REPAIR_HEADROOM_S:
                         run_repairs += 1
                         owed = 'edit_script'
                         found = (f"failed at {tried['stage']}: {tried.get('error')}\n"
@@ -477,6 +489,10 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
         out = best  # a later edit broke a script that could run: keep the one that could
         checks, data_spec, params = interface.check(out['script'])
         trace.append({'kept': 'last runnable version'})
+    if proven[0] is not None and grade(proven[1]) > grade(tried) and (tried is not None or grade(proven[1]) == 2):
+        out, tried = proven  # a later repair made it worse (or left it untested): keep the proven version
+        checks, data_spec, params = interface.check(out['script'])
+        trace.append({'kept': 'best dry-run version'})
     print('agent-trace', json.dumps(trace, default=str)[:6000])
     out = out or {}
     review = copy.deepcopy(out.get('review') or {})
