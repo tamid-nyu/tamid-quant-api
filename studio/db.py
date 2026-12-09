@@ -39,8 +39,10 @@ def run(sql, params=()):
 
 
 def migrate():
+    # schema.sql first, then each slice's own file in studio/migrations, in name order.
     with connect() as c:
-        c.execute(SCHEMA.read_text())
+        for path in [SCHEMA, *sorted(SCHEMA.with_name('migrations').glob('*.sql'))]:
+            c.execute(path.read_text())
 
 
 __all__ = ['connect', 'one', 'all_rows', 'run', 'migrate', 'Jsonb']
