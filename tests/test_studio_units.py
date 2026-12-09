@@ -425,3 +425,26 @@ def test_a_dry_run_that_never_trades_goes_back_once(monkeypatch):
     result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
     assert 'never held a position in 569 bars' in calls[1]['messages'][-1]['content'][-1]['content']
     assert len(calls) == 2 and result['review']['trial']['trades'] == 12 and '"lookback": 200' in result['script']
+
+
+def test_a_repair_that_makes_the_dry_run_worse_is_dropped(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls, seen = [], []
+
+    def post(url, json, timeout, headers):
+        calls.append(1)
+        if len(calls) == 1:
+            return reply(saved(interface.TEMPLATE, 'v1'))
+        n = len(calls)  # each "fix" adds a line that crashes
+        return reply(use('edit_script', {'edits': [{'old': '    return trend', 'new': f'    x{n} = params["missing"]\n    return trend'}]}, f'e{n}'))
+
+    def trial(script, wall):
+        seen.append(script)
+        if 'params["missing"]' in script:
+            return {'ok': False, 'stage': 'script', 'error': "KeyError: 'missing'"}
+        return {'ok': True, 'metrics': {'bars': 500, 'trades': 0, 'exposure': 0.0}}
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
+    assert len(calls) == 1 + agent.RUN_REPAIRS and len(seen) == agent.RUN_REPAIRS + 1
+    assert result['script'] == interface.TEMPLATE and result['review']['trial']['ok'] is True
+    assert agent.grade({'ok': True, 'metrics': {'trades': 3}}) == 2 and agent.grade(None) == 0
