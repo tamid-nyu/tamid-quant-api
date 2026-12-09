@@ -314,7 +314,7 @@ def test_a_dry_run_crash_goes_back_for_one_repair(monkeypatch):
     feedback = calls[1]['messages'][-1]['content'][-1]['content']
     assert 'dry run' in feedback and 'too many values to unpack' in feedback and 'line 22' in feedback
     assert len(calls) == 2 and len(runs) == 2 and all(w <= agent.TRIAL_WALL_S for w in runs)
-    assert 'mu, sd' not in result['script'] and result['review']['trial'] == {'ok': True, 'stage': None, 'error': None}
+    assert 'mu, sd' not in result['script'] and result['review']['trial']['ok'] is True
 
 
 def test_dry_run_trouble_never_costs_the_draft(monkeypatch):
@@ -406,3 +406,22 @@ def test_an_edit_that_breaks_the_script_falls_back_to_the_last_runnable_one(monk
     assert result['script'] == broken and agent.runnable(result['checks'])
     log = capsys.readouterr().out
     assert log.startswith('agent-trace') and 'last runnable version' in log
+
+
+def test_a_dry_run_that_never_trades_goes_back_once(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if len(calls) == 1:
+            return reply(saved(interface.TEMPLATE.replace('"lookback": 200', '"lookback": 9000'), 'v1'))
+        return reply(use('edit_script', {'edits': [{'old': '"lookback": 9000', 'new': '"lookback": 200'}]}, 'e1'))
+
+    def trial(script, wall):
+        flat = '9000' in script
+        return {'ok': True, 'metrics': {'bars': 569, 'trades': 0 if flat else 12, 'exposure': 0.0 if flat else 0.6}}
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
+    assert 'never held a position in 569 bars' in calls[1]['messages'][-1]['content'][-1]['content']
+    assert len(calls) == 2 and result['review']['trial']['trades'] == 12 and '"lookback": 200' in result['script']

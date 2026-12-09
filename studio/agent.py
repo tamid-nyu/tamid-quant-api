@@ -38,6 +38,7 @@ FIX_HEADROOM_S = 45
 MAX_TURNS = 20       # hard stop on model turns, whatever the model does
 TRIAL_HEADROOM_S = 40  # a dry run of the script in the sandbox (data pull + run) fits in this
 TRIAL_WALL_S = 60
+RUN_REPAIRS = 2      # dry-run repairs: a crash, and a script that never takes a position
 TRIAL_STAGES = ('setup', 'script', 'output')  # failures the script's own code causes
 
 
@@ -433,7 +434,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                     edit_retries += 1  # the fix did not apply: say why once, before spending a dry run
                     parts.append('\n'.join(fix_errors) + '\nUse exact snippets copied from the saved script.')
                     fix_errors = []
-                if trial and not parts and not problems and runnable(checks) and trials < 2 \
+                if trial and not parts and not problems and runnable(checks) and trials < RUN_REPAIRS + 1 \
                         and left() > TRIAL_HEADROOM_S:
                     trials += 1
                     try:
@@ -441,12 +442,19 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                     except Exception as e:  # noqa: BLE001 - no sandbox means no dry run, not a failed draft
                         tried = {'ok': None, 'stage': 'sandbox', 'error': str(e)[:200]}
                     trace[-1]['trial'] = f"{tried.get('ok')} {tried.get('stage') or ''} {str(tried.get('error') or '')[:120]}"
-                    if tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES \
-                            and run_repairs < 1 and left() > SAVE_HEADROOM_S * 0.75:
+                    m = (tried or {}).get('metrics') or {}
+                    crashed = tried and tried.get('ok') is False and tried.get('stage') in TRIAL_STAGES
+                    flat = tried and tried.get('ok') and m.get('bars') and not m.get('exposure') and not m.get('trades')
+                    if (crashed or flat) and run_repairs < RUN_REPAIRS and left() > SAVE_HEADROOM_S * 0.75:
                         run_repairs += 1
                         owed = 'edit_script'
-                        parts.append(f"A dry run of the script on its real data failed at {tried['stage']}: "
-                                     f"{tried.get('error')}\n{str(tried.get('detail') or '')[-1500:]}\n"
+                        found = (f"failed at {tried['stage']}: {tried.get('error')}\n"
+                                 f"{str(tried.get('detail') or '')[-1500:]}" if crashed else
+                                 f"finished but never held a position in {m.get('bars')} bars (0 trades). Usual "
+                                 'causes: a warm-up or training window longer than the data, NaNs that never clear '
+                                 '(a factor panel with gaps needs forward-fill or dropping empty columns), or '
+                                 'thresholds that can never trigger.')
+                        parts.append(f'A dry run of the script on its real data {found}\n'
                                      'Fix it with edit_script (exact snippet replacements), or save_strategy '
                                      'with the full result if much has to change.')
                 if fix_errors and parts:
@@ -488,7 +496,8 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None, trial=None):
                 {'section': 'Data Requirements',
                  'detail': f"{u['source']} {u['symbol'] or u['name']} does not pull: {u['detail']}"} for u in unresolved]
     if tried is not None:
-        review['trial'] = {k: tried.get(k) for k in ('ok', 'stage', 'error')}
+        review['trial'] = {**{k: tried.get(k) for k in ('ok', 'stage', 'error')},
+                           **{k: (tried.get('metrics') or {}).get(k) for k in ('bars', 'trades', 'exposure')}}
     return {
         'name': (out.get('name') or 'Untitled strategy')[:120],
         'summary': (out.get('summary') or '')[:300],
