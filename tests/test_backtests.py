@@ -285,3 +285,21 @@ def real_sandbox_checks(sandbox):
         assert secret not in env['log']
     net, _ = sandbox.run(job, script('pd.read_csv("https://example.com/x.csv")'), {'prices.csv.gz': raw})
     assert not net['ok']
+
+
+def test_unresolved_symbols_show_on_their_data_row(client):
+    c, sent, _ = client
+    h = sign_in(c, sent)
+    sid = new_strategy(c, h)
+    from studio import db
+    from studio.db import Jsonb
+    miss = {'name': 'prices', 'source': 'yahoo', 'symbol': 'SPY', 'detail': 'Yahoo: SPY: no data',
+            'candidates': [{'symbol': 'VOO', 'title': 'Vanguard S&P 500 ETF'}]}
+    gone = {**miss, 'symbol': 'QQQ'}  # a symbol no longer in DATA is not shown
+    db.run('update strategies set review = %s where id::text = %s',
+           (Jsonb({'missing': [], 'assumptions': [], 'questions': [], 'unresolved': [miss, gone]}), sid))
+    rows = c.get(f'/platform/strategies/{sid}/data', headers=h).json()
+    assert rows[0]['unresolved'] == [miss]
+    # Once the entry pulls, the row is no longer missing.
+    pulled = c.post(f'/platform/strategies/{sid}/data', json={}, headers=h).json()
+    assert pulled[0]['dataset']['status'] == 'ready' and pulled[0]['unresolved'] == []

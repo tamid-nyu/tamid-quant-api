@@ -247,8 +247,13 @@ def polymarket(req):
     for s in req['symbols']:
         token = s
         if not s.isdigit():
-            r = requests.get('https://gamma-api.polymarket.com/markets', params={'slug': s}, headers=UA, timeout=20)
-            found = r.json() if r.ok else []
+            found = []
+            for closed in (None, 'true'):  # the market list leaves out closed markets unless asked
+                r = requests.get('https://gamma-api.polymarket.com/markets', params={'slug': s, 'closed': closed},
+                                 headers=UA, timeout=20)
+                found = r.json() if r.ok else []
+                if found:
+                    break
             if not found:
                 raise DataError(f'Polymarket has no market {s}; use a market slug or a CLOB token id')
             token = json.loads(found[0]['clobTokenIds'])[0]
