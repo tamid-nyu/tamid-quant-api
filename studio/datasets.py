@@ -167,7 +167,8 @@ def coinbase(req):
 def fred(req):
     frames = []
     for s in req['symbols']:
-        r = requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv', headers=UA, timeout=25,
+        # FRED's edge refuses browser-like user agents from cloud addresses; the library default passes.
+        r = requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv', timeout=25,
                          params={'id': s, 'cosd': req['start'], 'coed': req['end'] or date.today().isoformat()})
         if not r.ok or not r.text.lower().startswith(('observation_date', 'date')):
             raise DataError(f'FRED has no series {s}')
@@ -239,7 +240,9 @@ def polymarket(req):
     if req['frequency'] not in POLY_FIDELITY:
         raise DataError('Polymarket has 1m, 5m, 1h and 1d prices')
     start, end = _ts(req['start']), min(_ts(req['end'], True), int(time.time()))
-    chunk = 86400 * (365 if req['frequency'] == '1d' else 14)
+    chunk = 86400 * 14  # the CLOB refuses windows longer than about 15 days
+    if req['frequency'] != '1d' and (end - start) / chunk > 60:
+        raise DataError('Intraday Polymarket history is limited to about two years; move start later')
     frames = []
     for s in req['symbols']:
         token = s
@@ -249,16 +252,16 @@ def polymarket(req):
             if not found:
                 raise DataError(f'Polymarket has no market {s}; use a market slug or a CLOB token id')
             token = json.loads(found[0]['clobTokenIds'])[0]
-        points, t = [], start
-        while t < end:
-            stop = min(end, t + chunk)
+        # Daily history comes in one call; finer history in windows of at most 14 days.
+        windows = [{'interval': 'max'}] if req['frequency'] == '1d' else \
+            [{'startTs': t, 'endTs': min(end, t + chunk)} for t in range(start, end, chunk)]
+        points = []
+        for window in windows:
             r = requests.get('https://clob.polymarket.com/prices-history', headers=UA, timeout=25,
-                             params={'market': token, 'startTs': t, 'endTs': stop,
-                                     'fidelity': POLY_FIDELITY[req['frequency']]})
+                             params={'market': token, 'fidelity': POLY_FIDELITY[req['frequency']], **window})
             if not r.ok:
                 raise DataError(f'Polymarket returned {r.status_code} for {s}')
-            points += r.json().get('history') or []
-            t = stop
+            points += [p for p in r.json().get('history') or [] if start <= p['t'] < end]
         if not points:
             raise DataError(f'Polymarket has no prices for {s} in this window')
         df = pd.DataFrame(points).drop_duplicates('t', keep='last')
