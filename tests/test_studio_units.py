@@ -199,7 +199,7 @@ def test_agent_saves_the_draft_with_unresolved_symbols(monkeypatch):
         return reply(use('fix_symbols', {'replacements': [{'old': 'KXNOPE', 'new': 'KXNOPE2'}]}, f'f{len(calls)}'))
 
     result = agent.write('one pager text ' * 20, post=post, lookup=lookup)
-    assert len(calls) == 1 + agent.DATA_ROUNDS
+    assert len(calls) == 1 + agent.DATA_ROUNDS + 1  # the last fix did not apply: said once more
     assert interface.passed(result['checks'])  # the draft is saved as written
     [u] = result['review']['unresolved']
     assert u['name'] == 'politics' and u['symbol'] == 'KXCR-NDAA' and u['source'] == 'kalshi'
@@ -335,3 +335,53 @@ def test_dry_run_trouble_never_costs_the_draft(monkeypatch):
     calls.clear()
     result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=slow)
     assert len(calls) == 1 and result['review']['trial']['stage'] == 'limits'
+
+
+def test_a_dry_run_crash_is_fixed_with_a_snippet_edit(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    broken = interface.TEMPLATE.replace('    return trend', '    mu, sd = close.mean()\n    return trend')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if len(calls) == 1:
+            return reply(saved(broken, 'v1'))
+        if len(calls) == 2:  # a snippet that is not in the script is sent back once
+            return reply(use('edit_script', {'edits': [{'old': 'mu, sd = close.std()', 'new': ''}]}, 'e1'))
+        return reply(use('edit_script', {'edits': [{'old': '    mu, sd = close.mean()\n', 'new': ''}]}, 'e2'))
+
+    def trial(script, wall):
+        return {'ok': False, 'stage': 'script', 'error': 'ValueError'} if 'mu, sd' in script else {'ok': True}
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(), trial=trial)
+    assert any(t['name'] == 'edit_script' for t in calls[1]['tools'])
+    assert 'not found' in calls[2]['messages'][-1]['content'][-1]['content']
+    assert len(calls) == 3 and result['script'] == interface.TEMPLATE and result['review']['trial']['ok'] is True
+
+
+def test_a_reply_without_its_script_never_replaces_the_draft(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    calls = []
+
+    def post(url, json, timeout, headers):
+        calls.append(copy.deepcopy(json))
+        if len(calls) == 1:  # cut off at the output cap
+            return reply(use('save_strategy', {'name': 'JEDI', 'summary': 's'}, 'c1'))
+        if len(calls) == 2:
+            return reply(saved(KALSHI_SCRIPT, 'v2'))
+        return reply(use('save_strategy', {'name': 'JEDI v3', 'summary': 'better'}, f'c{len(calls)}'))
+
+    result = agent.write('one pager text ' * 20, post=post, lookup=Lookup(bad={'KXCR-NDAA'}))
+    assert 'without a script' in calls[1]['messages'][-1]['content'][-1]['content']
+    assert result['script'] == KALSHI_SCRIPT and result['name'] == 'JEDI v3'
+
+
+def test_a_late_error_keeps_the_saved_draft(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+
+    class Broken(Lookup):
+        def validate(self, spec, cache=None):
+            raise RuntimeError('Kalshi is down')
+    result = agent.write('one pager text ' * 20, lookup=Broken(),
+                         post=lambda url, json, timeout, headers: reply(saved(interface.TEMPLATE, 'v')))
+    assert result['script'] == interface.TEMPLATE and interface.passed(result['checks'])
