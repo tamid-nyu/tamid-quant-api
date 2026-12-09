@@ -91,6 +91,7 @@ Symbols (every DATA symbol must exist and pull):
   months: for a factor across the backtest, use several real markets (settled ones hold the history),
   set start no earlier than the history you need, and let positions() handle gaps (forward-fill or
   skip days with no value).
+- Fields each source has: {'; '.join(f"{k}: {', '.join(sorted(v))}" for k, v in symbols.FIELDS.items())}.
 - When a market the one-pager names does not exist, use the closest real one and record the
   substitution in review.assumptions; when nothing close exists, leave it out and list it in
   review.missing. A handful of searches is enough; then call save_strategy.
@@ -195,6 +196,14 @@ def route(oidc_token=None):
     if not token:
         raise AgentUnavailable('No model credentials: no AI Gateway OIDC token and no ANTHROPIC_API_KEY')
     return GATEWAY_URL, {'Authorization': f'Bearer {token}'}, os.getenv('AGENT_MODEL') or GATEWAY_MODEL
+
+
+ADVISORY_CHECKS = ('data_used',)
+
+
+def runnable(checks):
+    """The checks a backtest needs (all but the advisory ones) pass."""
+    return bool(checks) and all(c['ok'] for c in checks if c['id'] not in ADVISORY_CHECKS)
 
 
 def _timeout(deadline, floor=20):
@@ -353,20 +362,21 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
         if out is None:
             feedback = fix_errors[0]
             lookups += 1
-        elif not interface.passed(checks):
-            if repairs < INTERFACE_REPAIRS and left() > SAVE_HEADROOM_S / 2:
+        else:
+            parts = []
+            if not interface.passed(checks) and repairs < INTERFACE_REPAIRS and left() > SAVE_HEADROOM_S / 2:
                 repairs += 1
                 failed = [f"{c['id']}: {c['detail']}" for c in checks if not c['ok']]
-                feedback = ('The script failed interface checks:\n' + '\n'.join(failed)
-                            + '\nFix them and call save_strategy again with the full result.')
-        else:
-            problems = lookup.validate(data_spec, cache) if data_spec else []
-            if (problems or fix_errors) and rounds < DATA_ROUNDS and left() > FIX_HEADROOM_S:
-                rounds += 1
-                feedback = ('\n'.join(fix_errors) + '\n' if fix_errors else '') + \
-                    (data_feedback(problems, lookup) if problems else 'Every symbol now pulls.')
-                if not problems:
-                    feedback = None
+                parts.append('The script failed interface checks:\n' + '\n'.join(failed)
+                             + '\nFix them and call save_strategy again with the full result.')
+            # Data is checked whenever the script can run, even while an advisory check (data_used) fails.
+            problems = lookup.validate(data_spec, cache) if runnable(checks) and data_spec else []
+            if problems and (parts or rounds < DATA_ROUNDS and left() > FIX_HEADROOM_S):
+                rounds += 0 if parts else 1
+                parts.append(data_feedback(problems, lookup))
+            if fix_errors and parts:
+                parts.insert(0, '\n'.join(fix_errors))
+            feedback = '\n\n'.join(parts) or None
         if feedback is None:
             break
         fixing, since = out is not None, 0
@@ -374,7 +384,7 @@ def write(one_pager_text, oidc_token=None, post=None, lookup=None):
                      {'role': 'user', 'content': results + [_result(final, feedback, True)]}]
     out = out or {}
     review = copy.deepcopy(out.get('review') or {})
-    if interface.passed(checks) and data_spec:
+    if runnable(checks) and data_spec:
         problems = lookup.validate(data_spec, cache)
         unresolved = [{'name': p['name'], 'source': p['source'], 'symbol': p['symbol'], 'detail': p['detail'],
                        'candidates': [{k: c.get(k) for k in ('symbol', 'title', 'opened', 'closes') if c.get(k)}
